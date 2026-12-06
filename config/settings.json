@@ -1,0 +1,11 @@
+{
+  "app_name": "demo-project",
+  "environment": "production",
+  "database": {
+    "url": "postgresql://app:placeholder@db:5432/demo"
+  },
+  "features": {
+    "tax_calculation": true,
+    "discount_codes": true
+  }
+}

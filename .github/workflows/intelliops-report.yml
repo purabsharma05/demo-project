@@ -1,0 +1,69 @@
+# IntelliOps: sends the result of the CI workflow to your IntelliOps backend.
+name: IntelliOps report
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Send result to IntelliOps
+        env:
+          INTELLIOPS_API_URL: ${{ secrets.INTELLIOPS_API_URL }}
+          INTELLIOPS_API_KEY: ${{ secrets.INTELLIOPS_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW: ${{ github.event.workflow_run.name }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: |
+          set -uo pipefail
+          if [ -z "${INTELLIOPS_API_URL:-}" ] || [ -z "${INTELLIOPS_API_KEY:-}" ]; then
+            echo "::warning::IntelliOps: add the INTELLIOPS_API_URL and INTELLIOPS_API_KEY secrets."; exit 0
+          fi
+          URL="${INTELLIOPS_API_URL%/}"
+          TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+          umask 077; printf 'X-API-Key: %s\n' "$INTELLIOPS_API_KEY" > "$TMP/hdr"
+
+          FAILED_JOBS="$(gh run view "$RUN_ID" --repo "$REPO" --json jobs \
+            --jq '[.jobs[] | select(.conclusion=="failure") | .name] | join(", ")' 2>/dev/null || true)"
+          meta() {
+            jq -n --arg run_id "$RUN_ID" --arg repository "$REPO" --arg branch "$BRANCH" \
+              --arg commit_sha "$SHA" --arg workflow_name "$WORKFLOW" --arg failed_job "${FAILED_JOBS:-none}" \
+              '{run_id:$run_id, repository:$repository, branch:$branch, commit_sha:$commit_sha,
+                workflow_name:$workflow_name, failed_job:$failed_job}'
+          }
+
+          case "$CONCLUSION" in
+            failure)
+              gh run view "$RUN_ID" --repo "$REPO" --log-failed 2>/dev/null | tail -c 150000 > "$TMP/logs.txt" || true
+              [ -s "$TMP/logs.txt" ] || echo "(GitHub returned no failed-step logs for this run)" > "$TMP/logs.txt"
+              meta | jq --rawfile logs "$TMP/logs.txt" '. + {logs:$logs}' > "$TMP/body.json"
+              ENDPOINT="/api/analyze" ;;
+            success)
+              meta | jq '. + {status:"SUCCESS"}' > "$TMP/body.json"
+              ENDPOINT="/api/runs" ;;
+            *) echo "IntelliOps: ignoring conclusion '$CONCLUSION'."; exit 0 ;;
+          esac
+
+          code="$(curl -sS -o "$TMP/resp.json" -w '%{http_code}' --max-time 120 -X POST "$URL$ENDPOINT" \
+            -H "Content-Type: application/json" -H "@$TMP/hdr" --data-binary @"$TMP/body.json" 2>"$TMP/err" || true)"
+          case "$code" in
+            2??)
+              echo "IntelliOps: reported run $RUN_ID ($CONCLUSION)."
+              if [ "$CONCLUSION" = "failure" ]; then
+                jq -r '"IntelliOps analysis -> severity: \(.run.analysis.severity) | root cause: \(.run.analysis.root_cause)"' "$TMP/resp.json" 2>/dev/null || true
+              fi ;;
+            *)
+              echo "::warning::IntelliOps report failed (HTTP ${code:-none}): $(head -c 300 "$TMP/resp.json" 2>/dev/null) $(head -c 200 "$TMP/err" 2>/dev/null)" ;;
+          esac
+          exit 0
